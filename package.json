@@ -1,6 +1,6 @@
 {
   "name": "nexustrade-robinhood-connect",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Connect a Robinhood account to NexusTrade with one command. Robinhood's OAuth only completes to localhost, so this runs the authorization on your machine and links the result to your NexusTrade account.",
   "license": "MIT",
   "type": "module",
