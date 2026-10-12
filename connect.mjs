@@ -90,6 +90,22 @@ async function registerClient() {
 
 /** Resolves with the authorization code once the browser lands back on localhost. */
 function waitForCode(expectedState) {
+  const connectedPage = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robinhood connected — NexusTrade</title>
+</head>
+<body style="margin:0;background:#111318;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;">
+<div style="text-align:center;padding:48px 40px;background:#1a1a1a;border:1px solid #333333;border-radius:20px;max-width:420px;margin:24px;">
+<div style="width:64px;height:64px;border-radius:50%;background:rgba(34,197,94,0.15);color:#22c55e;font-size:30px;line-height:64px;margin:0 auto 20px;">&#10003;</div>
+<h1 style="font-size:22px;color:#ffffff;margin:0 0 10px;">Robinhood connected</h1>
+<p style="font-size:14px;color:#9ca3af;line-height:1.6;margin:0 0 16px;">Your account is linked to NexusTrade. You can close this window &mdash; the connect page updates automatically.</p>
+<p style="font-size:12px;color:#6b7280;margin:0;">Next: deploy a live portfolio on NexusTrade to start trading this account.</p>
+</div>
+</body>
+</html>`;
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url || "", REDIRECT_URI);
@@ -100,9 +116,7 @@ function waitForCode(expectedState) {
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(
-        "<h3>Robinhood connected. You can close this tab and return to NexusTrade.</h3>"
-      );
+      res.end(connectedPage);
       server.close();
       if (!code) return reject(new Error("No code in callback"));
       if (state !== expectedState) return reject(new Error("State mismatch (CSRF)"));
