@@ -21,6 +21,7 @@
 import * as crypto from "crypto";
 import * as http from "http";
 import { exec } from "child_process";
+import * as readline from "readline/promises";
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -156,9 +157,13 @@ async function confirmTargetAccount() {
 
   console.log("\nStep 1 of 2: confirm your NexusTrade account.");
   console.log("A NexusTrade page is opening. Check that it shows YOUR account, then confirm.");
-  console.log("(If nothing opens, paste this URL into the browser where you use NexusTrade):\n");
-  console.log(confirmUrl + "\n");
   openBrowser(confirmUrl);
+  if (args.includes("--print-url")) {
+    console.log("\nConfirm link (private to this run; never send it to anyone):\n");
+    console.log(confirmUrl + "\n");
+  } else {
+    console.log("If nothing opens, run the command again with --print-url.\n");
+  }
 
   const deadline = Date.now() + WAIT_LIMIT_MS;
   while (Date.now() < deadline) {
@@ -167,9 +172,29 @@ async function confirmTargetAccount() {
       confirmSecret,
     });
     if (status.confirmed) return status.account;
+    if (status.refused) {
+      throw new Error(
+        "This command was created by a different NexusTrade account than the one signed in on this computer. " +
+          "Nothing was linked. If someone sent you this command, do not run it again."
+      );
+    }
     await sleep(2000);
   }
   throw new Error("Timed out waiting for confirmation. Generate a new command and try again.");
+}
+
+async function confirmInTerminal(account) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question(
+      `\nLink your Robinhood login to the NexusTrade account ${account}? Type "yes" to continue: `
+    );
+    if (answer.trim().toLowerCase() !== "yes") {
+      throw new Error("Cancelled. Nothing was linked.");
+    }
+  } finally {
+    rl.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +413,7 @@ async function redeem(tokens) {
 
 try {
   const account = await confirmTargetAccount();
-  console.log(`Confirmed: linking Robinhood to NexusTrade account ${account}.`);
+  await confirmInTerminal(account);
 
   await runOAuth(redeem);
 

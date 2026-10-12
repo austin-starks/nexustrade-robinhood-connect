@@ -18,7 +18,7 @@ Forwarding a port does not help — the redirect target is chosen by Robinhood's
 
 ## What happens when you run it
 
-1. Generates a one-time secret on your machine and opens `https://nexustrade.io/live-trading/robinhood/pair` with the pairing code and that secret in the URL fragment (never sent to a server log). You confirm there while signed in to NexusTrade; the page refuses if you are signed in to a different account than the one the code names. The command waits for that confirmation before contacting Robinhood.
+1. Generates a one-time secret on your machine and opens `https://nexustrade.io/live-trading/robinhood/pair` with the pairing code and that secret in the URL fragment (never sent to a server log). You confirm there while signed in to NexusTrade; the page refuses if you are signed in to a different account than the one the code names. The command waits for that confirmation, then shows the full email of the account it will link and asks you to type `yes` in the terminal before contacting Robinhood. If the page refused because the code belongs to another account, the command stops at once.
 2. Registers the NexusTrade OAuth client with Robinhood's trading API. Registration is idempotent and always registers both redirects — the localhost one used here and the production one used by the web flow — so running this command never breaks the web connect flow for anyone.
 3. Opens `https://robinhood.com/oauth` with a PKCE challenge. You log in and approve; Robinhood may also send an approval prompt to your phone.
    The callback listener binds to loopback only (`127.0.0.1`, plus `::1` when available) and ignores any request that does not carry this run's OAuth `state`.
@@ -36,6 +36,7 @@ It cannot place trades, read balances, or act as your NexusTrade credentials. It
 | Flag | Default | Purpose |
 |---|---|---|
 | `--pair <code>` | required | Pairing code from the NexusTrade connect page |
+| `--print-url` | off | Also print the confirm link, for when no browser opens. The link is private to this run; never send it to anyone. |
 
 The environment variables `ROBINHOOD_REGISTER_URL`, `ROBINHOOD_AUTH_URL`, `ROBINHOOD_TOKEN_URL`, `ROBINHOOD_MCP_URL`, `ROBINHOOD_CALLBACK_PORT`, and `NEXUSTRADE_API_URL` override the corresponding endpoints. Each override must point at the owning service over `https` (`robinhood.com` or a subdomain for the Robinhood ones, `nexustrade.io` or a subdomain such as staging for `NEXUSTRADE_API_URL`) or at `localhost` for development. The command refuses any other host, because the authorization code and tokens flow through these endpoints. There is no `--api` flag; earlier versions accepted one.
 
