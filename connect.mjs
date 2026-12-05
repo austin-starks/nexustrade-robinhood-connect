@@ -19,112 +19,226 @@
  */
 
 import * as crypto from "crypto";
+import * as fs from "fs";
 import * as http from "http";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import * as readline from "readline/promises";
+import { fileURLToPath } from "url";
+
+const SCOPE = "internal";
+const DEFAULT_CALLBACK_PORT = 3999;
+// Matches the pairing code's lifetime on the server (shared across confirm + OAuth).
+const WAIT_LIMIT_MS = 10 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 30 * 1000;
+const POLL_INTERVAL_MS = 2000;
+
+const CALLBACK_SECURITY_HEADERS = Object.freeze({
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+  Connection: "close",
+});
 
 // ---------------------------------------------------------------------------
-// Arguments
+// Arguments & configuration validation
 // ---------------------------------------------------------------------------
 
-const args = process.argv.slice(2);
-function option(name) {
-  const index = args.indexOf(name);
-  return index === -1 ? undefined : args[index + 1];
+export function option(name, argv = process.argv.slice(2)) {
+  const prefix = `${name}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === name) {
+      const value = argv[i + 1];
+      if (value === undefined || value === "" || value.startsWith("-")) {
+        throw new Error(`Missing value for ${name}.`);
+      }
+      return value;
+    }
+    if (arg.startsWith(prefix)) {
+      const value = arg.slice(prefix.length);
+      if (value === "" || value.startsWith("-")) {
+        throw new Error(`Missing value for ${name}.`);
+      }
+      return value;
+    }
+  }
+  return undefined;
 }
 
-const REGISTER_URL = trustedUrl(
-  "ROBINHOOD_REGISTER_URL",
-  "https://agent.robinhood.com/oauth/trading/register",
-  "robinhood.com"
-);
-const AUTH_URL = trustedUrl("ROBINHOOD_AUTH_URL", "https://robinhood.com/oauth", "robinhood.com");
-const TOKEN_URL = trustedUrl(
-  "ROBINHOOD_TOKEN_URL",
-  "https://api.robinhood.com/oauth2/token/",
-  "robinhood.com"
-);
-const MCP_RESOURCE = trustedUrl(
-  "ROBINHOOD_MCP_URL",
-  "https://agent.robinhood.com/mcp/trading",
-  "robinhood.com"
-);
-const SCOPE = "internal";
-const CALLBACK_PORT = Number(process.env.ROBINHOOD_CALLBACK_PORT || 3999);
-const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}/callback`;
-const API_BASE = trustedUrl("NEXUSTRADE_API_URL", "https://nexustrade.io", "nexustrade.io")
-  .replace(/\/+$/, "");
-// Robinhood collapses every dynamic-client-registration call onto one shared
-// client and REPLACES its redirect_uris in place. Registering only localhost
-// would unregister the production redirect and break the web connect flow —
-// so both are always registered together.
-const REGISTER_REDIRECT_URIS = [
-  REDIRECT_URI,
-  "https://nexustrade.io/live-trading/robinhood",
-];
-// Matches the pairing code's lifetime on the server.
-const WAIT_LIMIT_MS = 10 * 60 * 1000;
+export function parseCallbackPort(raw, defaultPort = DEFAULT_CALLBACK_PORT) {
+  if (raw === undefined || raw === null || raw === "") {
+    return defaultPort;
+  }
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    throw new Error(
+      `ROBINHOOD_CALLBACK_PORT must be an integer between 1 and 65535 (got "${raw}").`
+    );
+  }
+  const port = Number(str);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `ROBINHOOD_CALLBACK_PORT must be an integer between 1 and 65535 (got "${raw}").`
+    );
+  }
+  return port;
+}
 
 // Every endpoint override is limited to the owning service's domain (https)
-// or this machine, because the authorization code and tokens flow through
-// them. A command line someone else writes for you cannot point your
+// or this machine (http/https), because the authorization code and tokens flow
+// through them. A command line someone else writes for you cannot point your
 // Robinhood login at their server.
-function trustedUrl(envName, fallback, domain) {
-  const raw = process.env[envName] || fallback;
+export function trustedUrl(envName, fallback, domain, env = process.env) {
+  const raw = env[envName] || fallback;
+  if (typeof raw !== "string" || raw.length === 0 || /[\x00-\x1f\x7f\s]/.test(raw)) {
+    throw new Error(`${envName} is not a valid URL: ${raw}`);
+  }
   let url;
   try {
     url = new URL(raw);
   } catch {
-    console.error(`${envName} is not a valid URL: ${raw}`);
-    process.exit(1);
+    throw new Error(`${envName} is not a valid URL: ${raw}`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`Refusing ${envName}: credentials in URL are not allowed.`);
   }
   const host = url.hostname.toLowerCase();
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(host);
-  const owned = host === domain || host.endsWith(`.${domain}`);
-  if (!(loopback || (owned && url.protocol === "https:"))) {
-    console.error(
-      `Refusing ${envName}=${url.origin}: only https://${domain} (or a subdomain) or localhost is allowed.`
+  const normalizedDomain = domain.toLowerCase();
+  const owned = host === normalizedDomain || host.endsWith(`.${normalizedDomain}`);
+  const allowed =
+    (loopback && (url.protocol === "http:" || url.protocol === "https:")) ||
+    (owned && url.protocol === "https:");
+  if (!allowed) {
+    throw new Error(
+      `Refusing ${envName}=${url.origin}: only https://${domain} (or a subdomain) or http(s)://localhost is allowed.`
     );
-    process.exit(1);
+  }
+  if (url.search || url.hash) {
+    throw new Error(
+      `Refusing ${envName}: query strings and fragments are not allowed in endpoint URLs.`
+    );
+  }
+  if (!/^[A-Za-z0-9/._~:-]*$/.test(url.pathname)) {
+    throw new Error(
+      `Refusing ${envName}: endpoint path contains disallowed characters.`
+    );
   }
   return url.href;
 }
 
-if (args.includes("--api")) {
-  console.error(
-    "The --api flag was removed. Copy the command from your NexusTrade connect page again."
-  );
-  process.exit(1);
-}
-
-const pairingCode = option("--pair");
-if (!pairingCode) {
-  console.error(
-    "Usage: npx nexustrade-robinhood-connect --pair <code from the NexusTrade connect page>\n" +
-      "The code is shown on the Robinhood connect page and expires in 10 minutes."
-  );
-  process.exit(1);
-}
-
-const base64Url = (buf) =>
+export const base64Url = (buf) =>
   buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-const escapeHtml = (text) =>
+export const escapeHtml = (text) =>
   String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function openBrowser(url) {
-  if (process.platform === "darwin") exec(`open "${url}"`);
-  else if (process.platform === "win32") exec(`start "" "${url}"`);
-  else exec(`xdg-open "${url}"`);
+// ---------------------------------------------------------------------------
+// Safe browser launcher (no shell interpolation)
+// ---------------------------------------------------------------------------
+
+export function validateBrowserUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    throw new Error("Refusing to open empty URL in browser.");
+  }
+  if (/[\x00-\x1f\x7f\s"]/.test(rawUrl)) {
+    throw new Error("Refusing to open URL containing whitespace, quotes, or control characters.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Refusing to open invalid URL in browser.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Refusing to open URL with unsupported scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Refusing to open URL containing embedded credentials.");
+  }
+  if (/[\x00-\x1f\x7f\s"]/.test(parsed.href)) {
+    throw new Error("Refusing to open URL with unsafe serialized characters.");
+  }
+  return parsed.href;
 }
 
-async function postNexusTrade(path, payload) {
-  const res = await fetch(`${API_BASE}${path}`, {
+export function getBrowserCommand(safeUrl, platform = process.platform) {
+  if (platform === "darwin") return ["open", [safeUrl]];
+  // Avoid cmd.exe on Windows: cmd parses '&' (present in OAuth query/fragment URLs)
+  // and other metacharacters even with shell: false. rundll32 url.dll,FileProtocolHandler
+  // delegates directly to ShellExecute with zero shell parsing.
+  if (platform === "win32") return ["rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl]];
+  return ["xdg-open", [safeUrl]];
+}
+
+export function openBrowser(rawUrl, options = {}) {
+  const safeUrl = validateBrowserUrl(rawUrl);
+  const platform = options.platform ?? process.platform;
+  const runner = options.execFile ?? execFile;
+  const log = options.log ?? console.log;
+  const [command, commandArgs] = getBrowserCommand(safeUrl, platform);
+
+  let handledError = false;
+  const handleError = (err) => {
+    if (!err || handledError) return;
+    handledError = true;
+    if (typeof options.onError === "function") {
+      options.onError(err, safeUrl);
+    } else {
+      log(`\nCould not open a browser automatically. Open this URL manually:\n${safeUrl}\n`);
+    }
+  };
+
+  try {
+    const child = runner(
+      command,
+      commandArgs,
+      { shell: false, windowsHide: true },
+      (err) => {
+        if (err) handleError(err);
+      }
+    );
+    if (child && typeof child.on === "function") {
+      child.on("error", handleError);
+    }
+    return child;
+  } catch (err) {
+    handleError(err);
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
+
+export class HttpError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+export function isTransientError(err) {
+  if (err instanceof HttpError) {
+    return err.status >= 500 || err.status === 429 || err.status === 408;
+  }
+  // Network errors, timeouts (DOMException TimeoutError / AbortError), DNS/socket hiccups
+  return err instanceof Error || (typeof DOMException !== "undefined" && err instanceof DOMException);
+}
+
+export async function postNexusTrade(path, payload, options = {}) {
+  const apiBase = options.apiBase;
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const res = await fetchFn(`${apiBase}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   let body = {};
@@ -133,7 +247,9 @@ async function postNexusTrade(path, payload) {
   } catch {
     // non-JSON error body
   }
-  if (!res.ok) throw new Error(body.message ?? text);
+  if (!res.ok) {
+    throw new HttpError(body.message ?? text, res.status);
+  }
   return body;
 }
 
@@ -148,51 +264,129 @@ async function postNexusTrade(path, payload) {
 // Robinhood to their account: their account is not the one you are signed in
 // to, so the confirm page refuses and nothing is linked.
 
-const confirmSecret = base64Url(crypto.randomBytes(32));
+export async function confirmTargetAccount(options) {
+  const {
+    apiBase,
+    pairingCode,
+    confirmSecret,
+    deadline,
+    printUrl = false,
+    pollIntervalMs = POLL_INTERVAL_MS,
+    postFn = (path, payload, opts) => postNexusTrade(path, payload, { ...opts, apiBase }),
+    openBrowserFn = openBrowser,
+    sleepFn = sleep,
+    log = console.log,
+  } = options;
 
-async function confirmTargetAccount() {
   const confirmUrl =
-    `${API_BASE}/live-trading/robinhood/pair` +
+    `${apiBase}/live-trading/robinhood/pair` +
     `#code=${encodeURIComponent(pairingCode)}&secret=${confirmSecret}`;
 
-  console.log("\nStep 1 of 2: confirm your NexusTrade account.");
-  console.log("A NexusTrade page is opening. Check that it shows YOUR account, then confirm.");
-  openBrowser(confirmUrl);
-  if (args.includes("--print-url")) {
-    console.log("\nConfirm link (private to this run; never send it to anyone):\n");
-    console.log(confirmUrl + "\n");
+  log("\nStep 1 of 2: confirm your NexusTrade account.");
+  log("A NexusTrade page is opening. Check that it shows YOUR account, then confirm.");
+
+  let printedConfirmUrl = false;
+  openBrowserFn(confirmUrl, {
+    onError: () => {
+      if (!printUrl && !printedConfirmUrl) {
+        printedConfirmUrl = true;
+        log("\nCould not open a browser automatically.");
+        log("Confirm link (private to this run; never send it to anyone):\n");
+        log(confirmUrl + "\n");
+      }
+    },
+  });
+  if (printUrl) {
+    printedConfirmUrl = true;
+    log("\nConfirm link (private to this run; never send it to anyone):\n");
+    log(confirmUrl + "\n");
   } else {
-    console.log("If nothing opens, run the command again with --print-url.\n");
+    log("If nothing opens, run the command again with --print-url.\n");
   }
 
-  const deadline = Date.now() + WAIT_LIMIT_MS;
+  let consecutiveErrors = 0;
   while (Date.now() < deadline) {
-    const status = await postNexusTrade("/api/livetrading/robinhood/pairing/status", {
-      pairingCode,
-      confirmSecret,
-    });
-    if (status.confirmed) return status.account;
+    let status;
+    try {
+      const remaining = deadline - Date.now();
+      status = await postFn(
+        "/api/livetrading/robinhood/pairing/status",
+        { pairingCode, confirmSecret },
+        { timeoutMs: Math.min(FETCH_TIMEOUT_MS, Math.max(1_000, remaining)) }
+      );
+      consecutiveErrors = 0;
+    } catch (err) {
+      if (!isTransientError(err)) {
+        throw err;
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors === 1) {
+        log("Temporary error checking confirmation status; retrying…");
+      }
+      const remainingAfter = deadline - Date.now();
+      if (remainingAfter <= 0) break;
+      const delayMs = Math.min(pollIntervalMs * Math.min(consecutiveErrors + 1, 5), remainingAfter);
+      await sleepFn(delayMs);
+      continue;
+    }
+    if (status.confirmed) {
+      if (
+        typeof status.account !== "string" ||
+        !status.account.trim() ||
+        /[\x00-\x1f\x7f]/.test(status.account)
+      ) {
+        throw new Error(
+          "NexusTrade confirmed the pairing without identifying the target account."
+        );
+      }
+      return status.account.trim();
+    }
     if (status.refused) {
       throw new Error(
         "This command was created by a different NexusTrade account than the one signed in on this computer. " +
           "Nothing was linked. If someone sent you this command, do not run it again."
       );
     }
-    await sleep(2000);
+    const remainingAfter = deadline - Date.now();
+    if (remainingAfter <= 0) break;
+    await sleepFn(Math.min(pollIntervalMs, remainingAfter));
   }
   throw new Error("Timed out waiting for confirmation. Generate a new command and try again.");
 }
 
-async function confirmInTerminal(account) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question(
-      `\nLink your Robinhood login to the NexusTrade account ${account}? Type "yes" to continue: `
+export async function confirmInTerminal(account, options = {}) {
+  if (typeof account !== "string" || !account.trim() || /[\x00-\x1f\x7f]/.test(account)) {
+    throw new Error("Refusing to link: target NexusTrade account was not provided or is invalid.");
+  }
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  if (!input.isTTY) {
+    throw new Error(
+      "Interactive terminal required to confirm linking your Robinhood account. Re-run this command in a terminal."
     );
+  }
+  if (input.readableEnded || input.destroyed) {
+    throw new Error("Cancelled. Nothing was linked.");
+  }
+  const rl = readline.createInterface({ input, output });
+  const abortController = new AbortController();
+  const onClose = () => abortController.abort();
+  rl.once("close", onClose);
+  try {
+    let answer;
+    try {
+      answer = await rl.question(
+        `\nLink your Robinhood login to the NexusTrade account ${account.trim()}? Type "yes" to continue: `,
+        { signal: abortController.signal }
+      );
+    } catch {
+      throw new Error("Cancelled. Nothing was linked.");
+    }
     if (answer.trim().toLowerCase() !== "yes") {
       throw new Error("Cancelled. Nothing was linked.");
     }
   } finally {
+    rl.off("close", onClose);
     rl.close();
   }
 }
@@ -201,18 +395,25 @@ async function confirmInTerminal(account) {
 // Step 2: OAuth 2.1 — dynamic client registration + PKCE (S256) + localhost
 // ---------------------------------------------------------------------------
 
-async function registerClient() {
-  const res = await fetch(REGISTER_URL, {
+export async function registerClient(options) {
+  const {
+    registerUrl,
+    redirectUris,
+    fetchFn = fetch,
+    timeoutMs = FETCH_TIMEOUT_MS,
+  } = options;
+  const res = await fetchFn(registerUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({
       client_name: "NexusTrade",
-      redirect_uris: REGISTER_REDIRECT_URIS,
+      redirect_uris: redirectUris,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
       scope: SCOPE,
     }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`Registration failed ${res.status}: ${await res.text()}`);
   const body = await res.json();
@@ -220,7 +421,7 @@ async function registerClient() {
   return body.client_id;
 }
 
-function resultPage(ok, message) {
+export function resultPage(ok, message) {
   const color = ok ? "#22c55e" : "#ef4444";
   const tint = ok ? "rgba(34,197,94,0.15)" : "rgba(239,68,68,0.15)";
   const title = ok ? "Robinhood connected" : "Connection failed";
@@ -246,13 +447,49 @@ ${next}
 </html>`;
 }
 
+export function timingSafeStringEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function isAllowedLoopbackHost(hostHeader, expectedPort) {
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  if (
+    normalized === `localhost:${expectedPort}` ||
+    normalized === `127.0.0.1:${expectedPort}` ||
+    normalized === `[::1]:${expectedPort}`
+  ) {
+    return true;
+  }
+  if (
+    expectedPort === 80 &&
+    (normalized === "localhost" || normalized === "127.0.0.1" || normalized === "[::1]")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Listens on loopback only. Requests whose state does not match this run are
  * answered and ignored, so a stray or forged request cannot end the run. The
  * matching request's response is held open until the caller knows the result.
  */
-function startCallbackServer(expectedState) {
+export function startCallbackServer(expectedState, options = {}) {
+  if (typeof expectedState !== "string" || expectedState.length === 0) {
+    throw new Error("expectedState must be a non-empty string.");
+  }
+  const requestedPort = options.port ?? DEFAULT_CALLBACK_PORT;
+  const timeoutMs = options.timeoutMs ?? WAIT_LIMIT_MS;
+  const listenIpv6 = options.listenIpv6 ?? true;
+
+  let boundPort = requestedPort;
   let settled = false;
+  let closed = false;
   let resolveCallback;
   let rejectCallback;
   const callback = new Promise((resolve, reject) => {
@@ -261,54 +498,139 @@ function startCallbackServer(expectedState) {
   });
 
   const handler = (req, res) => {
-    const url = new URL(req.url || "", REDIRECT_URI);
-    if (url.pathname !== "/callback") {
-      res.writeHead(404).end();
+    if (req.method !== "GET") {
+      res
+        .writeHead(405, {
+          ...CALLBACK_SECURITY_HEADERS,
+          Allow: "GET",
+          "Content-Type": "text/plain; charset=utf-8",
+        })
+        .end("Method Not Allowed");
       return;
     }
-    if (url.searchParams.get("state") !== expectedState) {
+
+    if (!isAllowedLoopbackHost(req.headers.host, boundPort)) {
       res
-        .writeHead(400, { "Content-Type": "text/plain; charset=utf-8" })
+        .writeHead(403, {
+          ...CALLBACK_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        })
+        .end("Forbidden host.");
+      return;
+    }
+
+    let url;
+    try {
+      const rawUrl = req.url || "";
+      const expectedOrigin = `http://localhost:${boundPort}`;
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.startsWith("/\\")) {
+        throw new TypeError("Request target must be origin-form.");
+      }
+      url = new URL(rawUrl, expectedOrigin);
+      if (url.origin !== expectedOrigin) {
+        throw new TypeError("Request target resolved outside loopback origin.");
+      }
+    } catch {
+      res
+        .writeHead(400, {
+          ...CALLBACK_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        })
+        .end("Bad Request");
+      return;
+    }
+
+    if (url.pathname !== "/callback") {
+      res.writeHead(404, CALLBACK_SECURITY_HEADERS).end();
+      return;
+    }
+
+    if (!timingSafeStringEqual(url.searchParams.get("state"), expectedState)) {
+      res
+        .writeHead(400, {
+          ...CALLBACK_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        })
         .end("This request does not belong to the running connect command.");
       return;
     }
+
     if (settled) {
-      res.writeHead(409, { "Content-Type": "text/plain; charset=utf-8" }).end("Already handled.");
+      res
+        .writeHead(409, {
+          ...CALLBACK_SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8",
+        })
+        .end("Already handled.");
       return;
     }
+
     settled = true;
     const respond = (ok, message) =>
-      res
-        .writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" })
-        .end(resultPage(ok, message));
+      new Promise((resolve) => {
+        if (res.writableEnded || res.destroyed) {
+          resolve();
+          return;
+        }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(flushGuard);
+          resolve();
+        };
+        const flushGuard = setTimeout(finish, 250);
+        flushGuard.unref?.();
+        res.once("close", finish);
+        res.once("error", finish);
+        res.writeHead(200, {
+          ...CALLBACK_SECURITY_HEADERS,
+          "Content-Type": "text/html; charset=utf-8",
+        });
+        res.end(resultPage(ok, message));
+      });
+
     const code = url.searchParams.get("code");
     if (!code) {
       const reason =
         url.searchParams.get("error_description") ||
         url.searchParams.get("error") ||
         "Robinhood returned no authorization code.";
-      respond(false, reason);
-      rejectCallback(new Error(`Robinhood authorization failed: ${reason}`));
+      respond(false, reason).finally(() => {
+        rejectCallback(new Error(`Robinhood authorization failed: ${reason}`));
+      });
       return;
     }
     resolveCallback({ code, respond });
   };
 
   const servers = [];
-  const listen = (host, required) =>
+  const listen = (host, portToBind, required) =>
     new Promise((resolve, reject) => {
       const server = http.createServer(handler);
       server.once("error", (err) => {
         if (required) {
           reject(
             new Error(
-              `Could not listen on ${host}:${CALLBACK_PORT} (${err.message}). ` +
+              `Could not listen on ${host}:${portToBind} (${err.message}). ` +
                 "Is another connect run still active?"
             )
           );
-        } else resolve();
+        } else {
+          resolve();
+        }
       });
-      server.listen(CALLBACK_PORT, host, () => {
+      server.listen(portToBind, host, () => {
+        if (closed) {
+          server.close();
+          server.closeAllConnections?.();
+          resolve();
+          return;
+        }
+        const addr = server.address();
+        if (required && addr && typeof addr === "object") {
+          boundPort = addr.port;
+        }
         servers.push(server);
         resolve();
       });
@@ -319,55 +641,104 @@ function startCallbackServer(expectedState) {
       settled = true;
       rejectCallback(new Error("Timed out waiting for Robinhood approval."));
     }
-  }, WAIT_LIMIT_MS);
+  }, Math.max(1, timeoutMs));
 
   const close = () => {
+    closed = true;
     clearTimeout(timer);
-    for (const server of servers) server.close();
+    for (const server of servers) {
+      server.close();
+      server.closeAllConnections?.();
+    }
   };
 
   // "localhost" may resolve to either loopback family; IPv6 is best effort.
-  const ready = listen("127.0.0.1", true).then(() => listen("::1", false));
+  const ready = listen("127.0.0.1", requestedPort, true)
+    .then(() => (listenIpv6 ? listen("::1", boundPort, false) : undefined))
+    .then(() => ({ port: boundPort }));
+
   return { ready, callback, close };
 }
 
-async function runOAuth(onTokens) {
-  const clientId = await registerClient();
+export async function runOAuth(onTokens, options) {
+  const {
+    registerUrl,
+    authUrl,
+    tokenUrl,
+    mcpResource,
+    callbackPort,
+    deadline,
+    fetchFn = fetch,
+    openBrowserFn = openBrowser,
+    log = console.log,
+  } = options;
+
+  const checkDeadline = () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error("Pairing code expired before Robinhood authorization completed. Generate a new command and try again.");
+    }
+    return remaining;
+  };
+
+  const redirectUri = `http://localhost:${callbackPort}/callback`;
+  // Robinhood collapses every dynamic-client-registration call onto one shared
+  // client and REPLACES its redirect_uris in place. Registering only localhost
+  // would unregister the production redirect and break the web connect flow —
+  // so both are always registered together.
+  const registerRedirectUris = [
+    redirectUri,
+    "https://nexustrade.io/live-trading/robinhood",
+  ];
+
+  const remainingBeforeRegister = checkDeadline();
+  const clientId = await registerClient({
+    registerUrl,
+    redirectUris: registerRedirectUris,
+    fetchFn,
+    timeoutMs: Math.min(FETCH_TIMEOUT_MS, Math.max(1_000, remainingBeforeRegister)),
+  });
+
+  const remainingBeforeServer = checkDeadline();
   const verifier = base64Url(crypto.randomBytes(32));
   const challenge = base64Url(crypto.createHash("sha256").update(verifier).digest());
   const state = base64Url(crypto.randomBytes(16));
 
   const authorizeUrl =
-    `${AUTH_URL}?response_type=code` +
+    `${authUrl}?response_type=code` +
     `&client_id=${encodeURIComponent(clientId)}` +
-    `&redirect_uri=${encodeURIComponent(REDIRECT_URI)}` +
+    `&redirect_uri=${encodeURIComponent(redirectUri)}` +
     `&state=${state}` +
     `&code_challenge=${challenge}&code_challenge_method=S256` +
     `&scope=${SCOPE}` +
-    `&resource=${encodeURIComponent(MCP_RESOURCE)}`;
+    `&resource=${encodeURIComponent(mcpResource)}`;
 
-  const callbackServer = startCallbackServer(state);
+  const callbackServer = startCallbackServer(state, {
+    port: callbackPort,
+    timeoutMs: remainingBeforeServer,
+  });
   try {
     await callbackServer.ready;
 
-    console.log("\nStep 2 of 2: log in to Robinhood and approve.");
-    console.log("(If nothing opens, paste this URL into a browser):\n");
-    console.log(authorizeUrl + "\n");
-    openBrowser(authorizeUrl);
+    log("\nStep 2 of 2: log in to Robinhood and approve.");
+    log("(If nothing opens, paste this URL into a browser):\n");
+    log(authorizeUrl + "\n");
+    openBrowserFn(authorizeUrl);
 
     const { code, respond } = await callbackServer.callback;
     try {
-      const res = await fetch(TOKEN_URL, {
+      const res = await fetchFn(tokenUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           grant_type: "authorization_code",
           code,
-          redirect_uri: REDIRECT_URI,
+          redirect_uri: redirectUri,
           client_id: clientId,
           code_verifier: verifier,
-          resource: MCP_RESOURCE,
+          resource: mcpResource,
         }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!res.ok) throw new Error(`Token exchange failed ${res.status}: ${await res.text()}`);
       const body = await res.json();
@@ -378,10 +749,13 @@ async function runOAuth(onTokens) {
         expiresIn: body.expires_in,
       });
     } catch (err) {
-      respond(false, `${err instanceof Error ? err.message : err} Return to your terminal for details.`);
+      await respond(
+        false,
+        `${err instanceof Error ? err.message : err} Return to your terminal for details.`
+      );
       throw err;
     }
-    respond(
+    await respond(
       true,
       "Your account is linked to NexusTrade. You can close this window — the connect page updates automatically."
     );
@@ -394,28 +768,102 @@ async function runOAuth(onTokens) {
 // Redeem: attach the tokens to the confirmed NexusTrade account
 // ---------------------------------------------------------------------------
 
-async function redeem(tokens) {
-  console.log("Linking to your NexusTrade account…");
+export async function redeem(tokens, options) {
+  const { apiBase, pairingCode, confirmSecret, fetchFn = fetch, log = console.log } = options;
+  log("Linking to your NexusTrade account…");
   try {
-    await postNexusTrade("/api/livetrading/robinhood/redeem", {
-      pairingCode,
-      confirmSecret,
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      expiresIn: tokens.expiresIn,
-    });
+    await postNexusTrade(
+      "/api/livetrading/robinhood/redeem",
+      {
+        pairingCode,
+        confirmSecret,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresIn: tokens.expiresIn,
+      },
+      { apiBase, fetchFn }
+    );
   } catch (err) {
-    throw new Error(`NexusTrade rejected the connection: ${err instanceof Error ? err.message : err}`);
+    throw new Error(
+      `NexusTrade rejected the connection: ${err instanceof Error ? err.message : err}`
+    );
   }
 }
 
 // ---------------------------------------------------------------------------
+// CLI entrypoint
+// ---------------------------------------------------------------------------
 
-try {
-  const account = await confirmTargetAccount();
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--api")) {
+    throw new Error(
+      "The --api flag was removed. Copy the command from your NexusTrade connect page again."
+    );
+  }
+
+  const pairingCode = option("--pair", argv);
+  if (!pairingCode) {
+    throw new Error(
+      "Usage: npx nexustrade-robinhood-connect --pair <code from the NexusTrade connect page>\n" +
+        "The code is shown on the Robinhood connect page and expires in 10 minutes."
+    );
+  }
+
+  const registerUrl = trustedUrl(
+    "ROBINHOOD_REGISTER_URL",
+    "https://agent.robinhood.com/oauth/trading/register",
+    "robinhood.com",
+    env
+  );
+  const authUrl = trustedUrl(
+    "ROBINHOOD_AUTH_URL",
+    "https://robinhood.com/oauth",
+    "robinhood.com",
+    env
+  );
+  const tokenUrl = trustedUrl(
+    "ROBINHOOD_TOKEN_URL",
+    "https://api.robinhood.com/oauth2/token/",
+    "robinhood.com",
+    env
+  );
+  const mcpResource = trustedUrl(
+    "ROBINHOOD_MCP_URL",
+    "https://agent.robinhood.com/mcp/trading",
+    "robinhood.com",
+    env
+  );
+  const callbackPort = parseCallbackPort(env.ROBINHOOD_CALLBACK_PORT);
+  const apiBase = trustedUrl(
+    "NEXUSTRADE_API_URL",
+    "https://nexustrade.io",
+    "nexustrade.io",
+    env
+  ).replace(/\/+$/, "");
+
+  const confirmSecret = base64Url(crypto.randomBytes(32));
+  const deadline = Date.now() + WAIT_LIMIT_MS;
+
+  const account = await confirmTargetAccount({
+    apiBase,
+    pairingCode,
+    confirmSecret,
+    deadline,
+    printUrl: argv.includes("--print-url"),
+  });
   await confirmInTerminal(account);
 
-  await runOAuth(redeem);
+  await runOAuth(
+    (tokens) => redeem(tokens, { apiBase, pairingCode, confirmSecret }),
+    {
+      registerUrl,
+      authUrl,
+      tokenUrl,
+      mcpResource,
+      callbackPort,
+      deadline,
+    }
+  );
 
   console.log(
     "\nDone! Your Robinhood account is connected to NexusTrade.\n" +
@@ -423,7 +871,22 @@ try {
       "From here, NexusTrade refreshes the connection server-side; you only\n" +
       "need this command again if the link ever expires."
   );
-} catch (err) {
-  console.error(`\nError: ${err instanceof Error ? err.message : err}`);
-  process.exit(1);
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  try {
+    await main();
+  } catch (err) {
+    console.error(`\nError: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
 }
