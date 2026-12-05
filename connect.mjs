@@ -21,6 +21,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as http from "http";
+import * as path from "path";
 import { execFile } from "child_process";
 import * as readline from "readline/promises";
 import { fileURLToPath } from "url";
@@ -114,7 +115,7 @@ export function trustedUrl(envName, fallback, domain, env = process.env) {
       `Refusing ${envName}=${url.origin}: only https://${domain} (or a subdomain) or http(s)://localhost is allowed.`
     );
   }
-  if (url.search || url.hash) {
+  if (url.search || url.hash || raw.includes("?") || raw.includes("#")) {
     throw new Error(
       `Refusing ${envName}: query strings and fragments are not allowed in endpoint URLs.`
     );
@@ -164,21 +165,29 @@ export function validateBrowserUrl(rawUrl) {
   return parsed.href;
 }
 
-export function getBrowserCommand(safeUrl, platform = process.platform) {
+export function getBrowserCommand(safeUrl, platform = process.platform, env = process.env) {
   if (platform === "darwin") return ["open", [safeUrl]];
   // Avoid cmd.exe on Windows: cmd parses '&' (present in OAuth query/fragment URLs)
   // and other metacharacters even with shell: false. rundll32 url.dll,FileProtocolHandler
   // delegates directly to ShellExecute with zero shell parsing.
-  if (platform === "win32") return ["rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl]];
+  if (platform === "win32") {
+    const rundll32 = path.win32.join(
+      env.SystemRoot || "C:\\Windows",
+      "System32",
+      "rundll32.exe"
+    );
+    return [rundll32, ["url.dll,FileProtocolHandler", safeUrl]];
+  }
   return ["xdg-open", [safeUrl]];
 }
 
 export function openBrowser(rawUrl, options = {}) {
   const safeUrl = validateBrowserUrl(rawUrl);
   const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
   const runner = options.execFile ?? execFile;
   const log = options.log ?? console.log;
-  const [command, commandArgs] = getBrowserCommand(safeUrl, platform);
+  const [command, commandArgs] = getBrowserCommand(safeUrl, platform, env);
 
   let handledError = false;
   const handleError = (err) => {
@@ -300,7 +309,7 @@ export async function confirmTargetAccount(options) {
     printedConfirmUrl = true;
     log("\nConfirm link (private to this run; never send it to anyone):\n");
     log(confirmUrl + "\n");
-  } else {
+  } else if (!printedConfirmUrl) {
     log("If nothing opens, run the command again with --print-url.\n");
   }
 
@@ -636,16 +645,18 @@ export function startCallbackServer(expectedState, options = {}) {
       });
     });
 
-  const timer = setTimeout(() => {
-    if (!settled) {
-      settled = true;
-      rejectCallback(new Error("Timed out waiting for Robinhood approval."));
-    }
-  }, Math.max(1, timeoutMs));
+  // Prevent UnhandledPromiseRejection if a timeout or error callback settles
+  // before the caller awaits `callback`; awaiting `callback` still rethrows.
+  callback.catch(() => {});
+
+  let timer = null;
 
   const close = () => {
     closed = true;
-    clearTimeout(timer);
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     for (const server of servers) {
       server.close();
       server.closeAllConnections?.();
@@ -654,8 +665,18 @@ export function startCallbackServer(expectedState, options = {}) {
 
   // "localhost" may resolve to either loopback family; IPv6 is best effort.
   const ready = listen("127.0.0.1", requestedPort, true)
-    .then(() => (listenIpv6 ? listen("::1", boundPort, false) : undefined))
-    .then(() => ({ port: boundPort }));
+    .then(() => (!closed && listenIpv6 ? listen("::1", boundPort, false) : undefined))
+    .then(() => {
+      if (!closed && !settled) {
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            rejectCallback(new Error("Timed out waiting for Robinhood approval."));
+          }
+        }, Math.max(1, timeoutMs));
+      }
+      return { port: boundPort };
+    });
 
   return { ready, callback, close };
 }
@@ -795,7 +816,7 @@ export async function redeem(tokens, options) {
 // ---------------------------------------------------------------------------
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
-  if (argv.includes("--api")) {
+  if (argv.some((arg) => arg === "--api" || arg.startsWith("--api="))) {
     throw new Error(
       "The --api flag was removed. Copy the command from your NexusTrade connect page again."
     );
@@ -873,10 +894,19 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   );
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
+export function isMainModule(
+  entryArg = process.argv[1],
+  moduleUrl = import.meta.url,
+  platform = process.platform
+) {
+  if (!entryArg) return false;
   try {
-    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+    const realpath = fs.realpathSync.native ?? fs.realpathSync;
+    const modulePath = realpath(fileURLToPath(moduleUrl));
+    const entryPath = realpath(entryArg);
+    return platform === "win32"
+      ? modulePath.toLowerCase() === entryPath.toLowerCase()
+      : modulePath === entryPath;
   } catch {
     return false;
   }

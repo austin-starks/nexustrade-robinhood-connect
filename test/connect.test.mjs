@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCb } from "node:child_process";
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,6 +16,7 @@ import {
   escapeHtml,
   getBrowserCommand,
   isAllowedLoopbackHost,
+  isMainModule,
   isTransientError,
   openBrowser,
   option,
@@ -183,7 +187,7 @@ describe("trustedUrl", () => {
     );
   });
 
-  it("rejects control characters, whitespace, query strings, and fragments", () => {
+  it("rejects control characters, whitespace, query strings, fragments, and bare trailing ? or #", () => {
     assert.throws(
       () =>
         trustedUrl("NEXUSTRADE_API_URL", "https://nexustrade.io", "nexustrade.io", {
@@ -197,6 +201,20 @@ describe("trustedUrl", () => {
           NEXUSTRADE_API_URL: "https://nexustrade.io/?a=1",
         }),
       /Refusing NEXUSTRADE_API_URL/
+    );
+    assert.throws(
+      () =>
+        trustedUrl("NEXUSTRADE_API_URL", "https://nexustrade.io", "nexustrade.io", {
+          NEXUSTRADE_API_URL: "https://nexustrade.io/#",
+        }),
+      /Refusing NEXUSTRADE_API_URL/
+    );
+    assert.throws(
+      () =>
+        trustedUrl("ROBINHOOD_AUTH_URL", "https://robinhood.com/oauth", "robinhood.com", {
+          ROBINHOOD_AUTH_URL: "https://robinhood.com/oauth?",
+        }),
+      /Refusing ROBINHOOD_AUTH_URL/
     );
   });
 });
@@ -228,11 +246,14 @@ describe("openBrowser & URL launcher hardening", () => {
     const url = "https://robinhood.com/oauth?a=1&b=2#frag";
     assert.deepEqual(getBrowserCommand(url, "darwin"), ["open", [url]]);
     assert.deepEqual(getBrowserCommand(url, "linux"), ["xdg-open", [url]]);
-    const [winCmd, winArgs] = getBrowserCommand(url, "win32");
+    const [winCmd, winArgs] = getBrowserCommand(url, "win32", {});
     assert.notEqual(winCmd.toLowerCase(), "cmd");
     assert.notEqual(winCmd.toLowerCase(), "cmd.exe");
-    assert.equal(winCmd, "rundll32.exe");
+    assert.equal(winCmd, "C:\\Windows\\System32\\rundll32.exe");
     assert.deepEqual(winArgs, ["url.dll,FileProtocolHandler", url]);
+
+    const [customWinCmd] = getBrowserCommand(url, "win32", { SystemRoot: "D:\\WINNT" });
+    assert.equal(customWinCmd, "D:\\WINNT\\System32\\rundll32.exe");
   });
 
   it("invokes execFile with shell: false and falls back cleanly on launcher error", () => {
@@ -482,9 +503,65 @@ describe("startCallbackServer hardening", () => {
       server.close();
     }
   });
+
+  it("does not trigger UnhandledPromiseRejection if timeout fires before awaiting callback", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const server = startCallbackServer("state-early-timeout", {
+      port: 0,
+      timeoutMs: 15,
+      listenIpv6: false,
+    });
+    try {
+      await server.ready;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(unhandled.length, 0);
+      await assert.rejects(() => server.callback, /Timed out waiting for Robinhood approval/);
+    } finally {
+      server.close();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("skips starting timeout timer and IPv6 listener when close() is called before ready", async () => {
+    const server = startCallbackServer("state-early-close", {
+      port: 0,
+      timeoutMs: 25,
+      listenIpv6: true,
+    });
+    server.close();
+    await server.ready;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
 });
 
 describe("confirmTargetAccount retries & shared deadline", () => {
+  it("does not print duplicate --print-url hint when openBrowser fails synchronously", async () => {
+    const logs = [];
+    const account = await confirmTargetAccount({
+      apiBase: "https://nexustrade.io",
+      pairingCode: "pair-123",
+      confirmSecret: "secret-123",
+      deadline: Date.now() + 30_000,
+      pollIntervalMs: 1,
+      printUrl: false,
+      openBrowserFn: (_url, opts) => {
+        opts.onError(new Error("spawn failed"));
+      },
+      sleepFn: async () => {},
+      log: (msg) => logs.push(msg),
+      postFn: async () => ({ confirmed: true, account: "alice@example.com" }),
+    });
+    assert.equal(account, "alice@example.com");
+    assert.ok(logs.some((line) => line.includes("Could not open a browser automatically.")));
+    assert.equal(
+      logs.some((line) => line.includes("run the command again with --print-url")),
+      false
+    );
+  });
+
   it("retries transient network and 5xx errors and succeeds once confirmed", async () => {
     let attempts = 0;
     const account = await confirmTargetAccount({
@@ -774,9 +851,35 @@ describe("CLI entrypoint validation", () => {
     assert.match(injRes.stderr, /Refusing NEXUSTRADE_API_URL/);
   });
 
-  it("exits non-zero on removed --api flag", async () => {
+  it("exits non-zero on removed --api and --api=<url> flags", async () => {
     const res = await runCli(["--api", "https://nexustrade.io", "--pair", "dummy-code"]);
     assert.equal(res.code, 1);
     assert.match(res.stderr, /--api flag was removed/);
+
+    const eqRes = await runCli(["--api=https://nexustrade.io", "--pair", "dummy-code"]);
+    assert.equal(eqRes.code, 1);
+    assert.match(eqRes.stderr, /--api flag was removed/);
+  });
+
+  it("executes main() when invoked through a symlinked bin entrypoint", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rh-connect-symlink-"));
+    const symlinkPath = path.join(tmpDir, "nexustrade-robinhood-connect");
+    try {
+      fs.symlinkSync(CONNECT_SCRIPT, symlinkPath);
+      assert.equal(isMainModule(symlinkPath, new URL("../connect.mjs", import.meta.url).href), true);
+      assert.equal(
+        isMainModule(symlinkPath, new URL("../connect.mjs", import.meta.url).href, "win32"),
+        true
+      );
+      try {
+        await execFileAsync(process.execPath, [symlinkPath, "--pair", "--print-url"]);
+        assert.fail("Expected symlinked CLI invocation to exit non-zero");
+      } catch (err) {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr || "", /Missing value for --pair/);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
