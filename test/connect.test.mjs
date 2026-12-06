@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   HttpError,
+  ResponseFormatError,
   confirmInTerminal,
   confirmTargetAccount,
   escapeHtml,
@@ -540,8 +541,8 @@ describe("startCallbackServer hardening", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 
-  it("ignores EADDRNOTAVAIL and EAFNOSUPPORT on ::1 while keeping 127.0.0.1 open", async () => {
-    for (const code of ["EADDRNOTAVAIL", "EAFNOSUPPORT"]) {
+  it("ignores EADDRNOTAVAIL, EAFNOSUPPORT, and EPROTONOSUPPORT on ::1 while keeping 127.0.0.1 open", async () => {
+    for (const code of ["EADDRNOTAVAIL", "EAFNOSUPPORT", "EPROTONOSUPPORT"]) {
       const events = [];
       let ipv4Closed = false;
       const createFakeServer = () => {
@@ -626,6 +627,75 @@ describe("startCallbackServer hardening", () => {
       assert.equal(ipv4ClosedConnections, true);
       server.close();
     }
+  });
+
+  it("awaits in-flight IPv4 server.close callback when close() races with ::1 error", async () => {
+    let finishIpv4Close = null;
+    let ipv4CloseFinished = false;
+    let triggerIpv6Error = null;
+    let readySettled = false;
+
+    const createFakeServer = () => {
+      const srv = new EventEmitter();
+      srv.listen = (port, host, cb) => {
+        if (host === "127.0.0.1") {
+          srv.address = () => ({ port });
+          queueMicrotask(() => cb());
+        } else {
+          triggerIpv6Error = () => {
+            srv.emit("error", Object.assign(new Error(`listen EADDRINUSE ::1:${port}`), { code: "EADDRINUSE" }));
+          };
+        }
+        return srv;
+      };
+      srv.close = (cb) => {
+        finishIpv4Close = () => {
+          ipv4CloseFinished = true;
+          cb?.();
+        };
+      };
+      srv.closeAllConnections = () => {};
+      return srv;
+    };
+
+    const server = startCallbackServer("state-close-race", {
+      port: 3999,
+      timeoutMs: 10_000,
+      listenIpv6: true,
+      createServer: createFakeServer,
+    });
+
+    const readyOutcome = server.ready.then(
+      () => {
+        readySettled = true;
+        throw new Error("Expected ready to reject");
+      },
+      (err) => {
+        readySettled = true;
+        return err;
+      }
+    );
+
+    // Wait until ::1 listen has started (so 127.0.0.1 is already in `servers`)
+    while (!triggerIpv6Error) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+
+    // Concurrent close() drains `servers` and starts async IPv4 close
+    server.close();
+    assert.ok(finishIpv4Close, "Expected IPv4 server.close to be invoked");
+
+    // Now ::1 fails while IPv4 close is still in flight
+    triggerIpv6Error();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(readySettled, false, "ready must wait for in-flight IPv4 server.close callback");
+    assert.equal(ipv4CloseFinished, false);
+
+    // Completing IPv4 close should allow ready to reject cleanly
+    finishIpv4Close();
+    const err = await readyOutcome;
+    assert.equal(ipv4CloseFinished, true);
+    assert.match(err.message, /\[::1\]:3999.*already listening/i);
   });
 
   it("fails closed on real ::1 port collision and releases 127.0.0.1", async (t) => {
@@ -795,8 +865,63 @@ describe("confirmTargetAccount retries & shared deadline", () => {
     assert.equal(isTransientError(new HttpError("err", 408)), true);
     assert.equal(isTransientError(new HttpError("err", 400)), false);
     assert.equal(isTransientError(new HttpError("err", 404)), false);
+    assert.equal(isTransientError(new ResponseFormatError("invalid json", 200)), false);
     assert.equal(isTransientError(new TypeError("fetch failed")), true);
     assert.equal(isTransientError(new DOMException("timeout", "TimeoutError")), true);
+  });
+
+  it("fails on attempt 1 without retrying when HTTP 200 returns invalid, non-object, or oversized JSON", async () => {
+    const cases = [
+      {
+        label: "invalid JSON",
+        res: () => new Response("<html>maintenance</html>", { status: 200 }),
+        pattern: /NexusTrade returned invalid JSON \(HTTP 200\)/,
+      },
+      {
+        label: "non-object JSON",
+        res: () => new Response("[]", { status: 200 }),
+        pattern: /NexusTrade returned an unexpected JSON response \(HTTP 200\)/,
+      },
+      {
+        label: "oversized body",
+        res: () => new Response("a".repeat(1024 * 1024 + 16), { status: 200 }),
+        pattern: /NexusTrade response exceeded \d+ bytes \(HTTP 200\)/,
+      },
+    ];
+
+    for (const tc of cases) {
+      let attempts = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () =>
+          confirmTargetAccount({
+            apiBase: "https://nexustrade.io",
+            pairingCode: "pair-123",
+            confirmSecret: "secret-123",
+            deadline: Date.now() + 30_000,
+            pollIntervalMs: 1,
+            openBrowserFn: () => {},
+            sleepFn: async (ms) => sleeps.push(ms),
+            log: () => {},
+            postFn: (reqPath, payload, opts) => {
+              attempts += 1;
+              return postNexusTrade(reqPath, payload, {
+                ...opts,
+                apiBase: "https://nexustrade.io",
+                fetchFn: async () => tc.res(),
+              });
+            },
+          }),
+        (err) => {
+          assert.ok(err instanceof ResponseFormatError, `Expected ResponseFormatError for ${tc.label}`);
+          assert.equal(err.status, 200);
+          assert.match(err.message, tc.pattern);
+          return true;
+        }
+      );
+      assert.equal(attempts, 1, `confirmTargetAccount retried on HTTP 200 ${tc.label}`);
+      assert.deepEqual(sleeps, [], `confirmTargetAccount slept on HTTP 200 ${tc.label}`);
+    }
   });
 
   it("enforces shared deadline in runOAuth when pairing window already expired", async () => {
@@ -914,6 +1039,7 @@ describe("redeem bounded transient retries", () => {
     assert.equal(isRetryableRedeemError(new HttpError("err", 500)), true);
     assert.equal(isRetryableRedeemError(new HttpError("err", 502)), true);
     assert.equal(isRetryableRedeemError(new HttpError("err", 503)), true);
+    assert.equal(isRetryableRedeemError(new ResponseFormatError("invalid json", 200)), false);
     assert.equal(isRetryableRedeemError(new TypeError("fetch failed")), true);
     assert.equal(isRetryableRedeemError(new DOMException("timeout", "TimeoutError")), true);
 
@@ -1001,6 +1127,50 @@ describe("redeem bounded transient retries", () => {
       );
       assert.equal(attempts, 1, `Expected 1 attempt for HTTP ${status}`);
       assert.deepEqual(sleeps, [], `Expected no backoff sleep for HTTP ${status}`);
+    }
+  });
+
+  it("never retries HTTP 200 malformed, non-object, or oversized responses in redeem()", async () => {
+    const cases = [
+      {
+        label: "invalid JSON",
+        res: () => new Response("<html>proxy</html>", { status: 200 }),
+        pattern: /NexusTrade rejected the connection: NexusTrade returned invalid JSON \(HTTP 200\)/,
+      },
+      {
+        label: "non-object JSON",
+        res: () => new Response("null", { status: 200 }),
+        pattern: /NexusTrade rejected the connection: NexusTrade returned an unexpected JSON response \(HTTP 200\)/,
+      },
+      {
+        label: "oversized body",
+        res: () => new Response("b".repeat(1024 * 1024 + 16), { status: 200 }),
+        pattern: /NexusTrade rejected the connection: NexusTrade response exceeded \d+ bytes \(HTTP 200\)/,
+      },
+    ];
+
+    for (const tc of cases) {
+      let attempts = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () =>
+          redeem(sampleTokens, {
+            apiBase: "https://nexustrade.io",
+            pairingCode: "pair-1",
+            confirmSecret: "sec-1",
+            retryDelayMs: 100,
+            maxAttempts: 4,
+            sleepFn: async (ms) => sleeps.push(ms),
+            log: () => {},
+            fetchFn: async () => {
+              attempts += 1;
+              return tc.res();
+            },
+          }),
+        tc.pattern
+      );
+      assert.equal(attempts, 1, `redeem() retried on HTTP 200 ${tc.label}`);
+      assert.deepEqual(sleeps, [], `redeem() slept on HTTP 200 ${tc.label}`);
     }
   });
 });
@@ -1152,7 +1322,12 @@ describe("upstream response size caps and malformed JSON handling", () => {
           apiBase: "https://nexustrade.io",
           fetchFn: async () => new Response("<html>maintenance</html>", { status: 200 }),
         }),
-      /NexusTrade returned invalid JSON \(HTTP 200\)/
+      (err) => {
+        assert.ok(err instanceof ResponseFormatError);
+        assert.equal(err.status, 200);
+        assert.match(err.message, /NexusTrade returned invalid JSON \(HTTP 200\)/);
+        return true;
+      }
     );
 
     const emptyOk = await postNexusTrade("/test", {}, {
@@ -1163,7 +1338,12 @@ describe("upstream response size caps and malformed JSON handling", () => {
 
     await assert.rejects(
       () => parseJsonResponse(new Response("not-json", { status: 200 }), "Test"),
-      /Test returned invalid JSON \(HTTP 200\)/
+      (err) => {
+        assert.ok(err instanceof ResponseFormatError);
+        assert.equal(err.status, 200);
+        assert.match(err.message, /Test returned invalid JSON \(HTTP 200\)/);
+        return true;
+      }
     );
   });
 });

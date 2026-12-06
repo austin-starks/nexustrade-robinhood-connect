@@ -36,7 +36,7 @@ const REDEEM_MAX_ATTEMPTS = 4;
 const REDEEM_RETRY_DELAY_MS = 1000;
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
-const IPV6_UNAVAILABLE_CODES = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT"]);
+const IPV6_UNAVAILABLE_CODES = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT", "EPROTONOSUPPORT"]);
 
 const CALLBACK_SECURITY_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
@@ -236,7 +236,18 @@ export class HttpError extends Error {
   }
 }
 
+export class ResponseFormatError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "ResponseFormatError";
+    this.status = status;
+  }
+}
+
 export function isTransientError(err) {
+  if (err instanceof ResponseFormatError) {
+    return false;
+  }
   if (err instanceof HttpError) {
     return err.status >= 500 || err.status === 429 || err.status === 408;
   }
@@ -315,24 +326,39 @@ export async function parseJsonResponse(res, contextLabel, maxBytes = MAX_JSON_B
   let body;
   if (text !== null) {
     if (truncated) {
-      throw new Error(`${contextLabel} response exceeded ${maxBytes} bytes (HTTP ${res.status}).`);
+      throw new ResponseFormatError(
+        `${contextLabel} response exceeded ${maxBytes} bytes (HTTP ${res.status}).`,
+        res.status
+      );
     }
     try {
       body = JSON.parse(text);
     } catch {
-      throw new Error(`${contextLabel} returned invalid JSON (HTTP ${res.status}).`);
+      throw new ResponseFormatError(
+        `${contextLabel} returned invalid JSON (HTTP ${res.status}).`,
+        res.status
+      );
     }
   } else if (typeof res.json === "function") {
     try {
       body = await res.json();
     } catch {
-      throw new Error(`${contextLabel} returned invalid JSON (HTTP ${res.status}).`);
+      throw new ResponseFormatError(
+        `${contextLabel} returned invalid JSON (HTTP ${res.status}).`,
+        res.status
+      );
     }
   } else {
-    throw new Error(`${contextLabel} returned an unreadable response (HTTP ${res.status}).`);
+    throw new ResponseFormatError(
+      `${contextLabel} returned an unreadable response (HTTP ${res.status}).`,
+      res.status
+    );
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new Error(`${contextLabel} returned an unexpected JSON response (HTTP ${res.status}).`);
+    throw new ResponseFormatError(
+      `${contextLabel} returned an unexpected JSON response (HTTP ${res.status}).`,
+      res.status
+    );
   }
   return body;
 }
@@ -365,7 +391,10 @@ export async function postNexusTrade(path, payload, options = {}) {
     return {};
   }
   if (truncated) {
-    throw new Error(`NexusTrade response exceeded ${MAX_JSON_BODY_BYTES} bytes (HTTP ${res.status}).`);
+    throw new ResponseFormatError(
+      `NexusTrade response exceeded ${MAX_JSON_BODY_BYTES} bytes (HTTP ${res.status}).`,
+      res.status
+    );
   }
   if (!text.trim()) {
     return {};
@@ -374,10 +403,13 @@ export async function postNexusTrade(path, payload, options = {}) {
   try {
     body = JSON.parse(text);
   } catch {
-    throw new Error(`NexusTrade returned invalid JSON (HTTP ${res.status}).`);
+    throw new ResponseFormatError(`NexusTrade returned invalid JSON (HTTP ${res.status}).`, res.status);
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw new Error(`NexusTrade returned an unexpected JSON response (HTTP ${res.status}).`);
+    throw new ResponseFormatError(
+      `NexusTrade returned an unexpected JSON response (HTTP ${res.status}).`,
+      res.status
+    );
   }
   return body;
 }
@@ -773,12 +805,26 @@ export function startCallbackServer(expectedState, options = {}) {
   };
 
   const servers = [];
+  const closingPromises = [];
 
   // Prevent UnhandledPromiseRejection if a timeout or error callback settles
   // before the caller awaits `callback`; awaiting `callback` still rethrows.
   callback.catch(() => {});
 
   let timer = null;
+
+  const closeServer = (server) => {
+    const promise = new Promise((resolve) => {
+      try {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      } catch {
+        resolve();
+      }
+    });
+    closingPromises.push(promise);
+    return promise;
+  };
 
   const closeServers = () => {
     closed = true;
@@ -787,19 +833,10 @@ export function startCallbackServer(expectedState, options = {}) {
       timer = null;
     }
     const activeServers = servers.splice(0, servers.length);
-    return Promise.all(
-      activeServers.map(
-        (server) =>
-          new Promise((resolve) => {
-            try {
-              server.close(() => resolve());
-              server.closeAllConnections?.();
-            } catch {
-              resolve();
-            }
-          })
-      )
-    );
+    for (const server of activeServers) {
+      closeServer(server);
+    }
+    return Promise.all(closingPromises);
   };
 
   const close = () => {
@@ -837,8 +874,7 @@ export function startCallbackServer(expectedState, options = {}) {
         server.listen(portToBind, host, () => {
           server.off?.("error", onError);
           if (closed) {
-            server.close();
-            server.closeAllConnections?.();
+            closeServer(server);
             resolve();
             return;
           }
