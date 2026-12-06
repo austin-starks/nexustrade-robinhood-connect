@@ -32,6 +32,11 @@ const DEFAULT_CALLBACK_PORT = 3999;
 const WAIT_LIMIT_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 30 * 1000;
 const POLL_INTERVAL_MS = 2000;
+const REDEEM_MAX_ATTEMPTS = 4;
+const REDEEM_RETRY_DELAY_MS = 1000;
+const MAX_ERROR_BODY_BYTES = 8 * 1024;
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+const IPV6_UNAVAILABLE_CODES = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT"]);
 
 const CALLBACK_SECURITY_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
@@ -239,6 +244,99 @@ export function isTransientError(err) {
   return err instanceof Error || (typeof DOMException !== "undefined" && err instanceof DOMException);
 }
 
+export function isRetryableRedeemError(err) {
+  if (err instanceof HttpError) {
+    return err.status >= 500;
+  }
+  return isTransientError(err);
+}
+
+async function readResponseTextBounded(res, maxBytes) {
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : MAX_ERROR_BODY_BYTES;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = limit - totalBytes;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            totalBytes += remaining;
+          }
+          truncated = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Already released or closed.
+      }
+    }
+    const text =
+      chunks.length === 0 ? "" : new TextDecoder("utf-8").decode(Buffer.concat(chunks));
+    return { text, truncated };
+  }
+  if (res.body === null) {
+    return { text: "", truncated: false };
+  }
+  if (typeof res.text === "function") {
+    const text = await res.text();
+    const buf = Buffer.from(text, "utf8");
+    if (buf.byteLength <= limit) {
+      return { text, truncated: false };
+    }
+    return {
+      text: new TextDecoder("utf-8").decode(buf.subarray(0, limit)),
+      truncated: true,
+    };
+  }
+  return { text: null, truncated: false };
+}
+
+export async function readTextWithLimit(res, maxBytes = MAX_ERROR_BODY_BYTES) {
+  const { text, truncated } = await readResponseTextBounded(res, maxBytes);
+  if (text === null) return "";
+  return truncated ? `${text}… [truncated]` : text;
+}
+
+export async function parseJsonResponse(res, contextLabel, maxBytes = MAX_JSON_BODY_BYTES) {
+  const { text, truncated } = await readResponseTextBounded(res, maxBytes);
+  let body;
+  if (text !== null) {
+    if (truncated) {
+      throw new Error(`${contextLabel} response exceeded ${maxBytes} bytes (HTTP ${res.status}).`);
+    }
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new Error(`${contextLabel} returned invalid JSON (HTTP ${res.status}).`);
+    }
+  } else if (typeof res.json === "function") {
+    try {
+      body = await res.json();
+    } catch {
+      throw new Error(`${contextLabel} returned invalid JSON (HTTP ${res.status}).`);
+    }
+  } else {
+    throw new Error(`${contextLabel} returned an unreadable response (HTTP ${res.status}).`);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`${contextLabel} returned an unexpected JSON response (HTTP ${res.status}).`);
+  }
+  return body;
+}
+
 export async function postNexusTrade(path, payload, options = {}) {
   const apiBase = options.apiBase;
   const fetchFn = options.fetchFn ?? fetch;
@@ -249,15 +347,37 @@ export async function postNexusTrade(path, payload, options = {}) {
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const text = await res.text();
-  let body = {};
+  if (!res.ok) {
+    const text = await readTextWithLimit(res);
+    let message = text;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && typeof parsed.message === "string") {
+        message = parsed.message;
+      }
+    } catch {
+      // non-JSON or truncated error body
+    }
+    throw new HttpError(message, res.status);
+  }
+  const { text, truncated } = await readResponseTextBounded(res, MAX_JSON_BODY_BYTES);
+  if (text === null) {
+    return {};
+  }
+  if (truncated) {
+    throw new Error(`NexusTrade response exceeded ${MAX_JSON_BODY_BYTES} bytes (HTTP ${res.status}).`);
+  }
+  if (!text.trim()) {
+    return {};
+  }
+  let body;
   try {
     body = JSON.parse(text);
   } catch {
-    // non-JSON error body
+    throw new Error(`NexusTrade returned invalid JSON (HTTP ${res.status}).`);
   }
-  if (!res.ok) {
-    throw new HttpError(body.message ?? text, res.status);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`NexusTrade returned an unexpected JSON response (HTTP ${res.status}).`);
   }
   return body;
 }
@@ -369,16 +489,37 @@ export async function confirmInTerminal(account, options = {}) {
   }
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
+  const deadline = options.deadline;
   if (!input.isTTY) {
     throw new Error(
       "Interactive terminal required to confirm linking your Robinhood account. Re-run this command in a terminal."
     );
+  }
+  let remaining = null;
+  if (deadline !== undefined) {
+    if (typeof deadline !== "number" || !Number.isFinite(deadline)) {
+      throw new Error("Invalid deadline.");
+    }
+    remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(
+        "Pairing code expired while waiting for terminal confirmation. Generate a new command and try again."
+      );
+    }
   }
   if (input.readableEnded || input.destroyed) {
     throw new Error("Cancelled. Nothing was linked.");
   }
   const rl = readline.createInterface({ input, output });
   const abortController = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  if (remaining !== null) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      abortController.abort();
+    }, Math.min(remaining, 0x7fffffff));
+  }
   const onClose = () => abortController.abort();
   rl.once("close", onClose);
   try {
@@ -389,12 +530,25 @@ export async function confirmInTerminal(account, options = {}) {
         { signal: abortController.signal }
       );
     } catch {
+      if (timedOut) {
+        throw new Error(
+          "Pairing code expired while waiting for terminal confirmation. Generate a new command and try again."
+        );
+      }
       throw new Error("Cancelled. Nothing was linked.");
+    }
+    if (timedOut || (deadline !== undefined && Date.now() >= deadline)) {
+      throw new Error(
+        "Pairing code expired while waiting for terminal confirmation. Generate a new command and try again."
+      );
     }
     if (answer.trim().toLowerCase() !== "yes") {
       throw new Error("Cancelled. Nothing was linked.");
     }
   } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
     rl.off("close", onClose);
     rl.close();
   }
@@ -424,9 +578,13 @@ export async function registerClient(options) {
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`Registration failed ${res.status}: ${await res.text()}`);
-  const body = await res.json();
-  if (!body.client_id) throw new Error("Registration returned no client_id");
+  if (!res.ok) {
+    throw new Error(`Registration failed ${res.status}: ${await readTextWithLimit(res)}`);
+  }
+  const body = await parseJsonResponse(res, "Registration");
+  if (typeof body.client_id !== "string" || !body.client_id) {
+    throw new Error("Registration returned no client_id");
+  }
   return body.client_id;
 }
 
@@ -495,6 +653,7 @@ export function startCallbackServer(expectedState, options = {}) {
   const requestedPort = options.port ?? DEFAULT_CALLBACK_PORT;
   const timeoutMs = options.timeoutMs ?? WAIT_LIMIT_MS;
   const listenIpv6 = options.listenIpv6 ?? true;
+  const createServer = options.createServer ?? http.createServer;
 
   let boundPort = requestedPort;
   let settled = false;
@@ -614,36 +773,6 @@ export function startCallbackServer(expectedState, options = {}) {
   };
 
   const servers = [];
-  const listen = (host, portToBind, required) =>
-    new Promise((resolve, reject) => {
-      const server = http.createServer(handler);
-      server.once("error", (err) => {
-        if (required) {
-          reject(
-            new Error(
-              `Could not listen on ${host}:${portToBind} (${err.message}). ` +
-                "Is another connect run still active?"
-            )
-          );
-        } else {
-          resolve();
-        }
-      });
-      server.listen(portToBind, host, () => {
-        if (closed) {
-          server.close();
-          server.closeAllConnections?.();
-          resolve();
-          return;
-        }
-        const addr = server.address();
-        if (required && addr && typeof addr === "object") {
-          boundPort = addr.port;
-        }
-        servers.push(server);
-        resolve();
-      });
-    });
 
   // Prevent UnhandledPromiseRejection if a timeout or error callback settles
   // before the caller awaits `callback`; awaiting `callback` still rethrows.
@@ -651,19 +780,83 @@ export function startCallbackServer(expectedState, options = {}) {
 
   let timer = null;
 
-  const close = () => {
+  const closeServers = () => {
     closed = true;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    for (const server of servers) {
-      server.close();
-      server.closeAllConnections?.();
-    }
+    const activeServers = servers.splice(0, servers.length);
+    return Promise.all(
+      activeServers.map(
+        (server) =>
+          new Promise((resolve) => {
+            try {
+              server.close(() => resolve());
+              server.closeAllConnections?.();
+            } catch {
+              resolve();
+            }
+          })
+      )
+    );
   };
 
-  // "localhost" may resolve to either loopback family; IPv6 is best effort.
+  const close = () => {
+    void closeServers();
+  };
+
+  const listen = (host, portToBind, required) =>
+    new Promise((resolve, reject) => {
+      const server = createServer(handler);
+      const onError = (err) => {
+        // Only ignore IPv6 errors that indicate IPv6 loopback is unavailable on
+        // this host. Collisions (EADDRINUSE) or permission errors (EACCES) must
+        // fail closed so another local process cannot shadow localhost on ::1.
+        if (!required && err && IPV6_UNAVAILABLE_CODES.has(err.code)) {
+          resolve();
+          return;
+        }
+        const displayHost = host.includes(":") ? `[${host}]` : host;
+        const hint =
+          err?.code === "EADDRINUSE"
+            ? " Another process is already listening on this loopback port (is another connect run still active?)."
+            : err?.code === "EACCES"
+              ? " Permission denied binding this loopback port."
+              : " Is another connect run still active?";
+        closeServers().finally(() => {
+          reject(
+            new Error(
+              `Could not listen on ${displayHost}:${portToBind} (${err?.message ?? err}).${hint}`
+            )
+          );
+        });
+      };
+      server.once("error", onError);
+      try {
+        server.listen(portToBind, host, () => {
+          server.off?.("error", onError);
+          if (closed) {
+            server.close();
+            server.closeAllConnections?.();
+            resolve();
+            return;
+          }
+          const addr = server.address();
+          if (required && addr && typeof addr === "object") {
+            boundPort = addr.port;
+          }
+          servers.push(server);
+          resolve();
+        });
+      } catch (err) {
+        server.off?.("error", onError);
+        onError(err);
+      }
+    });
+
+  // "localhost" may resolve to either loopback family; bind IPv4 and IPv6
+  // unless IPv6 loopback is unavailable on this host.
   const ready = listen("127.0.0.1", requestedPort, true)
     .then(() => (!closed && listenIpv6 ? listen("::1", boundPort, false) : undefined))
     .then(() => {
@@ -744,7 +937,11 @@ export async function runOAuth(onTokens, options) {
     log("\nStep 2 of 2: log in to Robinhood and approve.");
     log("(If nothing opens, paste this URL into a browser):\n");
     log(authorizeUrl + "\n");
-    openBrowserFn(authorizeUrl);
+    openBrowserFn(authorizeUrl, {
+      onError: () => {
+        log("Could not open a browser automatically. Paste the URL above into a browser.\n");
+      },
+    });
 
     const { code, respond } = await callbackServer.callback;
     try {
@@ -761,9 +958,13 @@ export async function runOAuth(onTokens, options) {
         }),
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-      if (!res.ok) throw new Error(`Token exchange failed ${res.status}: ${await res.text()}`);
-      const body = await res.json();
-      if (!body.access_token) throw new Error("Token exchange returned no access_token");
+      if (!res.ok) {
+        throw new Error(`Token exchange failed ${res.status}: ${await readTextWithLimit(res)}`);
+      }
+      const body = await parseJsonResponse(res, "Token exchange");
+      if (typeof body.access_token !== "string" || !body.access_token) {
+        throw new Error("Token exchange returned no access_token");
+      }
       await onTokens({
         accessToken: body.access_token,
         refreshToken: body.refresh_token,
@@ -790,25 +991,53 @@ export async function runOAuth(onTokens, options) {
 // ---------------------------------------------------------------------------
 
 export async function redeem(tokens, options) {
-  const { apiBase, pairingCode, confirmSecret, fetchFn = fetch, log = console.log } = options;
+  const {
+    apiBase,
+    pairingCode,
+    confirmSecret,
+    fetchFn = fetch,
+    postFn = (path, payload, opts) => postNexusTrade(path, payload, { ...opts, apiBase, fetchFn }),
+    sleepFn = sleep,
+    maxAttempts = REDEEM_MAX_ATTEMPTS,
+    retryDelayMs = REDEEM_RETRY_DELAY_MS,
+    log = console.log,
+  } = options;
+  const totalAttempts = Number.isFinite(maxAttempts)
+    ? Math.max(1, Math.floor(maxAttempts))
+    : REDEEM_MAX_ATTEMPTS;
+  const baseDelayMs =
+    Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : REDEEM_RETRY_DELAY_MS;
   log("Linking to your NexusTrade account…");
-  try {
-    await postNexusTrade(
-      "/api/livetrading/robinhood/redeem",
-      {
-        pairingCode,
-        confirmSecret,
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        expiresIn: tokens.expiresIn,
-      },
-      { apiBase, fetchFn }
-    );
-  } catch (err) {
-    throw new Error(
-      `NexusTrade rejected the connection: ${err instanceof Error ? err.message : err}`
-    );
+  let lastErr;
+  for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+    try {
+      await postFn(
+        "/api/livetrading/robinhood/redeem",
+        {
+          pairingCode,
+          confirmSecret,
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+          expiresIn: tokens.expiresIn,
+        },
+        { timeoutMs: FETCH_TIMEOUT_MS }
+      );
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableRedeemError(err) || attempt >= totalAttempts) {
+        break;
+      }
+      if (attempt === 1) {
+        log("Temporary error linking your NexusTrade account; retrying…");
+      }
+      const delayMs = Math.min(baseDelayMs * 2 ** (attempt - 1), 8_000);
+      await sleepFn(delayMs);
+    }
   }
+  throw new Error(
+    `NexusTrade rejected the connection: ${lastErr instanceof Error ? lastErr.message : lastErr}`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +1101,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     deadline,
     printUrl: argv.includes("--print-url"),
   });
-  await confirmInTerminal(account);
+  await confirmInTerminal(account, { deadline });
 
   await runOAuth(
     (tokens) => redeem(tokens, { apiBase, pairingCode, confirmSecret }),

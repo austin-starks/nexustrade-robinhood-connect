@@ -17,11 +17,15 @@ import {
   getBrowserCommand,
   isAllowedLoopbackHost,
   isMainModule,
+  isRetryableRedeemError,
   isTransientError,
   openBrowser,
   option,
   parseCallbackPort,
+  parseJsonResponse,
   postNexusTrade,
+  readTextWithLimit,
+  redeem,
   registerClient,
   runOAuth,
   startCallbackServer,
@@ -535,6 +539,136 @@ describe("startCallbackServer hardening", () => {
     await server.ready;
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
+
+  it("ignores EADDRNOTAVAIL and EAFNOSUPPORT on ::1 while keeping 127.0.0.1 open", async () => {
+    for (const code of ["EADDRNOTAVAIL", "EAFNOSUPPORT"]) {
+      const events = [];
+      let ipv4Closed = false;
+      const createFakeServer = () => {
+        const srv = new EventEmitter();
+        srv.listen = (port, host, cb) => {
+          events.push({ host, port });
+          if (host === "127.0.0.1") {
+            srv.address = () => ({ port: port || 43210 });
+            queueMicrotask(() => cb());
+          } else {
+            queueMicrotask(() => {
+              srv.emit("error", Object.assign(new Error(`listen ${code} ::1`), { code }));
+            });
+          }
+          return srv;
+        };
+        srv.close = (cb) => {
+          ipv4Closed = true;
+          cb?.();
+        };
+        srv.closeAllConnections = () => {};
+        return srv;
+      };
+
+      const server = startCallbackServer("state-ipv6-unavail", {
+        port: 0,
+        timeoutMs: 10_000,
+        listenIpv6: true,
+        createServer: createFakeServer,
+      });
+      const { port } = await server.ready;
+      assert.equal(port, 43210);
+      assert.equal(ipv4Closed, false);
+      assert.deepEqual(events, [
+        { host: "127.0.0.1", port: 0 },
+        { host: "::1", port: 43210 },
+      ]);
+      server.close();
+      assert.equal(ipv4Closed, true);
+    }
+  });
+
+  it("closes 127.0.0.1 listener and fails closed when ::1 returns EADDRINUSE or EACCES", async () => {
+    for (const [code, expectedPattern] of [
+      ["EADDRINUSE", /\[::1\]:3999.*already listening/i],
+      ["EACCES", /\[::1\]:3999.*Permission denied/i],
+    ]) {
+      let ipv4Closed = false;
+      let ipv4ClosedConnections = false;
+      const createFakeServer = () => {
+        const srv = new EventEmitter();
+        srv.listen = (port, host, cb) => {
+          if (host === "127.0.0.1") {
+            srv.address = () => ({ port });
+            queueMicrotask(() => cb());
+          } else {
+            queueMicrotask(() => {
+              srv.emit("error", Object.assign(new Error(`listen ${code} ::1:${port}`), { code }));
+            });
+          }
+          return srv;
+        };
+        srv.close = (cb) => {
+          ipv4Closed = true;
+          cb?.();
+        };
+        srv.closeAllConnections = () => {
+          ipv4ClosedConnections = true;
+        };
+        return srv;
+      };
+
+      const server = startCallbackServer("state-ipv6-collision", {
+        port: 3999,
+        timeoutMs: 10_000,
+        listenIpv6: true,
+        createServer: createFakeServer,
+      });
+
+      await assert.rejects(() => server.ready, expectedPattern);
+      assert.equal(ipv4Closed, true);
+      assert.equal(ipv4ClosedConnections, true);
+      server.close();
+    }
+  });
+
+  it("fails closed on real ::1 port collision and releases 127.0.0.1", async (t) => {
+    const squatter = net.createServer();
+    let occupiedPort = null;
+    try {
+      await new Promise((resolve, reject) => {
+        squatter.once("error", reject);
+        squatter.listen(0, "::1", () => {
+          occupiedPort = squatter.address().port;
+          resolve();
+        });
+      });
+    } catch (err) {
+      if (err && (err.code === "EADDRNOTAVAIL" || err.code === "EAFNOSUPPORT")) {
+        t.skip("IPv6 loopback ::1 is unavailable on this host");
+        return;
+      }
+      throw err;
+    }
+
+    try {
+      const server = startCallbackServer("state-real-ipv6-collision", {
+        port: occupiedPort,
+        timeoutMs: 10_000,
+        listenIpv6: true,
+      });
+      await assert.rejects(
+        () => server.ready,
+        new RegExp(`\\[::1\\]:${occupiedPort}.*already listening`, "i")
+      );
+
+      // Verify 127.0.0.1 was released cleanly by binding to it immediately
+      const verifier = net.createServer();
+      await new Promise((resolve, reject) => {
+        verifier.once("error", reject);
+        verifier.listen(occupiedPort, "127.0.0.1", resolve);
+      });
+      await new Promise((resolve) => verifier.close(resolve));
+    } finally {
+      await new Promise((resolve) => squatter.close(resolve));
+    }
+  });
 });
 
 describe("confirmTargetAccount retries & shared deadline", () => {
@@ -726,6 +860,312 @@ describe("confirmInTerminal", () => {
     inputEof.end();
     await assert.rejects(() => eofPromise, /Cancelled/);
   });
+
+  it("rejects immediately when deadline has already expired", async () => {
+    const input = new PassThrough();
+    input.isTTY = true;
+    const output = new PassThrough();
+    const chunks = [];
+    output.on("data", (c) => chunks.push(c));
+
+    await assert.rejects(
+      () => confirmInTerminal("alice@example.com", { input, output, deadline: Date.now() - 10 }),
+      /expired/i
+    );
+    assert.equal(Buffer.concat(chunks).toString("utf8"), "");
+  });
+
+  it("times out cleanly when user pauses at the TTY prompt past deadline", async () => {
+    const input = new PassThrough();
+    input.isTTY = true;
+    const output = new PassThrough();
+
+    const start = Date.now();
+    await assert.rejects(
+      () => confirmInTerminal("alice@example.com", { input, output, deadline: Date.now() + 40 }),
+      /Pairing code expired while waiting for terminal confirmation/
+    );
+    assert.ok(Date.now() - start < 2_000, "Expected prompt timeout to resolve promptly");
+  });
+
+  it("accepts 'yes' when entered before deadline and rejects invalid deadlines", async () => {
+    const input = new PassThrough();
+    input.isTTY = true;
+    const output = new PassThrough();
+    const promise = confirmInTerminal("alice@example.com", {
+      input,
+      output,
+      deadline: Date.now() + 5_000,
+    });
+    input.end("yes\n");
+    await promise;
+
+    await assert.rejects(
+      () => confirmInTerminal("alice@example.com", { input: Object.assign(new PassThrough(), { isTTY: true }), output, deadline: Number.NaN }),
+      /Invalid deadline/
+    );
+  });
+});
+
+describe("redeem bounded transient retries", () => {
+  const sampleTokens = { accessToken: "at-1", refreshToken: "rt-1", expiresIn: 3600 };
+
+  it("classifies 5xx and network/timeout errors as retryable and all 4xx as fatal", () => {
+    assert.equal(isRetryableRedeemError(new HttpError("err", 500)), true);
+    assert.equal(isRetryableRedeemError(new HttpError("err", 502)), true);
+    assert.equal(isRetryableRedeemError(new HttpError("err", 503)), true);
+    assert.equal(isRetryableRedeemError(new TypeError("fetch failed")), true);
+    assert.equal(isRetryableRedeemError(new DOMException("timeout", "TimeoutError")), true);
+
+    for (const status of [400, 401, 403, 404, 408, 409, 410, 422, 429]) {
+      assert.equal(
+        isRetryableRedeemError(new HttpError("client error", status)),
+        false,
+        `Expected HTTP ${status} not to be retried in redeem()`
+      );
+    }
+  });
+
+  it("retries transient 5xx and network errors with exponential backoff and succeeds", async () => {
+    let attempts = 0;
+    const sleeps = [];
+    const logs = [];
+    await redeem(sampleTokens, {
+      apiBase: "https://nexustrade.io",
+      pairingCode: "pair-1",
+      confirmSecret: "sec-1",
+      retryDelayMs: 500,
+      maxAttempts: 4,
+      sleepFn: async (ms) => sleeps.push(ms),
+      log: (msg) => logs.push(msg),
+      postFn: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new HttpError("Bad Gateway", 502);
+        if (attempts === 2) throw new TypeError("fetch failed");
+        if (attempts === 3) throw new DOMException("timeout", "TimeoutError");
+        return { ok: true };
+      },
+    });
+    assert.equal(attempts, 4);
+    assert.deepEqual(sleeps, [500, 1000, 2000]);
+    assert.equal(
+      logs.filter((line) => line.includes("retrying")).length,
+      1
+    );
+  });
+
+  it("stops after maxAttempts on persistent 5xx and wraps error", async () => {
+    let attempts = 0;
+    const sleeps = [];
+    await assert.rejects(
+      () =>
+        redeem(sampleTokens, {
+          apiBase: "https://nexustrade.io",
+          pairingCode: "pair-1",
+          confirmSecret: "sec-1",
+          retryDelayMs: 250,
+          maxAttempts: 3,
+          sleepFn: async (ms) => sleeps.push(ms),
+          log: () => {},
+          postFn: async () => {
+            attempts += 1;
+            throw new HttpError("Service Unavailable", 503);
+          },
+        }),
+      /NexusTrade rejected the connection: Service Unavailable/
+    );
+    assert.equal(attempts, 3);
+    assert.deepEqual(sleeps, [250, 500]);
+  });
+
+  it("never retries 4xx responses (400, 401, 404, 408, 409, 410, 429)", async () => {
+    for (const status of [400, 401, 404, 408, 409, 410, 429]) {
+      let attempts = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () =>
+          redeem(sampleTokens, {
+            apiBase: "https://nexustrade.io",
+            pairingCode: "pair-1",
+            confirmSecret: "sec-1",
+            retryDelayMs: 100,
+            maxAttempts: 4,
+            sleepFn: async (ms) => sleeps.push(ms),
+            log: () => {},
+            postFn: async () => {
+              attempts += 1;
+              throw new HttpError(`HTTP ${status} rejected`, status);
+            },
+          }),
+        new RegExp(`NexusTrade rejected the connection: HTTP ${status} rejected`)
+      );
+      assert.equal(attempts, 1, `Expected 1 attempt for HTTP ${status}`);
+      assert.deepEqual(sleeps, [], `Expected no backoff sleep for HTTP ${status}`);
+    }
+  });
+});
+
+describe("upstream response size caps and malformed JSON handling", () => {
+  it("readTextWithLimit caps streamed bytes and cancels upstream stream early", async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 20) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(4096).fill(65)); // 4 KB of 'A'
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const res = new Response(stream, { status: 502 });
+    const text = await readTextWithLimit(res, 8192);
+    assert.equal(cancelled, true);
+    assert.ok(chunksPulled <= 3, `Expected stream to stop early, pulled ${chunksPulled} chunks`);
+    assert.ok(text.endsWith("… [truncated]"));
+    assert.equal(text.slice(0, -("… [truncated]".length)), "A".repeat(8192));
+  });
+
+  it("caps oversized error responses in registerClient and wraps malformed JSON", async () => {
+    const hugeError = "X".repeat(64 * 1024);
+    await assert.rejects(
+      () =>
+        registerClient({
+          registerUrl: "https://agent.robinhood.com/oauth/trading/register",
+          redirectUris: ["http://localhost:3999/callback"],
+          fetchFn: async () => new Response(hugeError, { status: 502 }),
+        }),
+      (err) => {
+        assert.match(err.message, /^Registration failed 502: X+… \[truncated\]$/);
+        assert.ok(err.message.length < 9 * 1024, `Error too large: ${err.message.length}`);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        registerClient({
+          registerUrl: "https://agent.robinhood.com/oauth/trading/register",
+          redirectUris: ["http://localhost:3999/callback"],
+          fetchFn: async () => new Response("<html><body>Bad Gateway</body></html>", { status: 200 }),
+        }),
+      /Registration returned invalid JSON \(HTTP 200\)/
+    );
+
+    await assert.rejects(
+      () =>
+        registerClient({
+          registerUrl: "https://agent.robinhood.com/oauth/trading/register",
+          redirectUris: ["http://localhost:3999/callback"],
+          fetchFn: async () => new Response("null", { status: 200 }),
+        }),
+      /Registration returned an unexpected JSON response \(HTTP 200\)/
+    );
+  });
+
+  it("caps oversized error responses and wraps malformed JSON in runOAuth token exchange without leaking body", async () => {
+    const runTokenFailure = async (tokenResponse) => {
+      const probe = net.createServer();
+      await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+      const freePort = probe.address().port;
+      await new Promise((resolve) => probe.close(resolve));
+
+      let browserResPromise = null;
+      const fakeFetch = async (url) => {
+        if (url.endsWith("/register")) {
+          return new Response(JSON.stringify({ client_id: "client-xyz" }), { status: 200 });
+        }
+        if (url.endsWith("/token/")) {
+          return tokenResponse();
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      };
+
+      let caught;
+      try {
+        await runOAuth(async () => {}, {
+          registerUrl: "https://agent.robinhood.com/oauth/trading/register",
+          authUrl: "https://robinhood.com/oauth",
+          tokenUrl: "https://api.robinhood.com/oauth2/token/",
+          mcpResource: "https://agent.robinhood.com/mcp/trading",
+          callbackPort: freePort,
+          deadline: Date.now() + 30_000,
+          fetchFn: fakeFetch,
+          log: () => {},
+          openBrowserFn: (authorizeUrl) => {
+            const state = new URL(authorizeUrl).searchParams.get("state");
+            browserResPromise = fetch(
+              `http://127.0.0.1:${freePort}/callback?state=${encodeURIComponent(state)}&code=rh-code`
+            );
+          },
+        });
+      } catch (err) {
+        caught = err;
+      }
+      if (browserResPromise) {
+        const browserRes = await browserResPromise;
+        await browserRes.text();
+      }
+      return caught;
+    };
+
+    const bigErr = await runTokenFailure(() => new Response("E".repeat(64 * 1024), { status: 500 }));
+    assert.ok(bigErr instanceof Error);
+    assert.match(bigErr.message, /^Token exchange failed 500: E+… \[truncated\]$/);
+    assert.ok(bigErr.message.length < 9 * 1024);
+
+    const malformedErr = await runTokenFailure(
+      () => new Response('{"access_token":"secret-do-not-leak', { status: 200 })
+    );
+    assert.ok(malformedErr instanceof Error);
+    assert.match(malformedErr.message, /Token exchange returned invalid JSON \(HTTP 200\)/);
+    assert.equal(malformedErr.message.includes("secret-do-not-leak"), false);
+
+    const nullErr = await runTokenFailure(() => new Response("[]", { status: 200 }));
+    assert.ok(nullErr instanceof Error);
+    assert.match(nullErr.message, /Token exchange returned an unexpected JSON response \(HTTP 200\)/);
+  });
+
+  it("caps error body reads and rejects malformed 200 JSON in postNexusTrade while allowing empty 200", async () => {
+    await assert.rejects(
+      () =>
+        postNexusTrade("/test", {}, {
+          apiBase: "https://nexustrade.io",
+          fetchFn: async () => new Response("Z".repeat(64 * 1024), { status: 502 }),
+        }),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 502);
+        assert.ok(err.message.endsWith("… [truncated]"));
+        assert.ok(err.message.length < 9 * 1024);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        postNexusTrade("/test", {}, {
+          apiBase: "https://nexustrade.io",
+          fetchFn: async () => new Response("<html>maintenance</html>", { status: 200 }),
+        }),
+      /NexusTrade returned invalid JSON \(HTTP 200\)/
+    );
+
+    const emptyOk = await postNexusTrade("/test", {}, {
+      apiBase: "https://nexustrade.io",
+      fetchFn: async () => new Response("", { status: 200 }),
+    });
+    assert.deepEqual(emptyOk, {});
+
+    await assert.rejects(
+      () => parseJsonResponse(new Response("not-json", { status: 200 }), "Test"),
+      /Test returned invalid JSON \(HTTP 200\)/
+    );
+  });
 });
 
 describe("fetch AbortSignal.timeout & runOAuth end-to-end", () => {
@@ -810,6 +1250,67 @@ describe("fetch AbortSignal.timeout & runOAuth end-to-end", () => {
     assert.equal(browserRes.headers.get("cache-control"), "no-store");
     assert.equal(browserRes.headers.get("referrer-policy"), "no-referrer");
     assert.match(await browserRes.text(), /Robinhood connected/);
+  });
+
+  it("does not print authorizeUrl twice when openBrowser fails in runOAuth", async () => {
+    const probe = net.createServer();
+    await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const freePort = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    const logs = [];
+    let capturedAuthUrl = null;
+    let callbackResponsePromise = null;
+
+    const fakeFetch = async (url) => {
+      if (url.endsWith("/register")) {
+        return new Response(JSON.stringify({ client_id: "client-xyz" }), { status: 200 });
+      }
+      if (url.endsWith("/token/")) {
+        return new Response(
+          JSON.stringify({ access_token: "at-1", refresh_token: "rt-1", expires_in: 3600 }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    await runOAuth(async () => {}, {
+      registerUrl: "https://agent.robinhood.com/oauth/trading/register",
+      authUrl: "https://robinhood.com/oauth",
+      tokenUrl: "https://api.robinhood.com/oauth2/token/",
+      mcpResource: "https://agent.robinhood.com/mcp/trading",
+      callbackPort: freePort,
+      deadline: Date.now() + 30_000,
+      fetchFn: fakeFetch,
+      log: (msg) => logs.push(msg),
+      openBrowserFn: (authorizeUrl, opts) => {
+        capturedAuthUrl = authorizeUrl;
+        // Exercise the real openBrowser error-handling path with a failing execFile
+        openBrowser(authorizeUrl, {
+          ...opts,
+          platform: "linux",
+          log: (msg) => logs.push(msg),
+          execFile: (_cmd, _args, _execOpts, cb) => {
+            cb(Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }));
+            return new EventEmitter();
+          },
+        });
+        const state = new URL(authorizeUrl).searchParams.get("state");
+        callbackResponsePromise = fetch(
+          `http://127.0.0.1:${freePort}/callback?state=${encodeURIComponent(state)}&code=rh-code-99`
+        );
+      },
+    });
+
+    const browserRes = await callbackResponsePromise;
+    assert.equal(browserRes.status, 200);
+    await browserRes.text();
+
+    assert.ok(capturedAuthUrl);
+    const occurrences = logs.filter((line) => line.includes(capturedAuthUrl)).length;
+    assert.equal(occurrences, 1, `Expected authorizeUrl once in logs, got ${occurrences}`);
+    assert.ok(logs.some((line) => line.includes("Could not open a browser automatically")));
   });
 });
 
